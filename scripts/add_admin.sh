@@ -3,11 +3,14 @@
 #
 #   scripts/add_admin.sh you@example.com "Your name"   # asks for a password
 #   scripts/add_admin.sh --remove you@example.com
+#   scripts/add_admin.sh --list
 #
 # A moderator is its own account, not a Rift account: an auth user with a
 # password and no profile, listed in `central_admins` (001). This creates both
 # halves. The site then makes the new account set up an authenticator app on
 # its first sign-in, and central refuses every moderation call without it.
+# It has a day to do that (`central_admins.enrol_by`, 030): an account with
+# no authenticator by then is no moderator, and is removed and made again.
 #
 # The password is typed here and goes straight to central's Auth; nothing else
 # sees it. Piped rather than typed when stdin is not a terminal, so it can be
@@ -22,22 +25,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
-  sed -n '4,5p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,6p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
 }
 
 remove=false
+list=false
 while [[ ${1:-} == --* ]]; do
   case $1 in
     --remove) remove=true ;;
+    --list) list=true ;;
     *) usage ;;
   esac
   shift
 done
 email="${1:-}"
 name="${2:-Moderator}"
-[[ -n $email ]] || usage
-[[ $email == *@* ]] || { echo "That does not look like an email address." >&2; exit 1; }
+$list || [[ -n $email ]] || usage
+$list || [[ $email == *@* ]] || { echo "That does not look like an email address." >&2; exit 1; }
 
 # ── Credentials, held in variables only ─────────────────────
 env_value() { sed -n "s/^$1='\(.*\)'\$/\1/p" "$ROOT/stack/.env"; }
@@ -81,9 +86,44 @@ print(rows[0]["id"] if isinstance(rows, list) and rows else "")'
 if $remove; then
   id=$(user_id)
   [[ -n $id ]] || { echo "No account with that email." >&2; exit 1; }
+  # Only a moderator: the address is looked up in every account, and a Rift
+  # account's deletion would take its whole account with it.
+  gone=$(printf 'SELECT user_id FROM central_admins WHERE user_id = %s;' "$(quote "$id")" | sql)
+  [[ $gone != "[]" ]] || { echo "That account is not a moderator. Nothing was removed." >&2; exit 1; }
   printf 'DELETE FROM central_admins WHERE user_id = %s;' "$(quote "$id")" | sql >/dev/null
   auth -X DELETE "$URL/auth/v1/admin/users/$id" >/dev/null
   echo "Removed moderator $email."
+  exit 0
+fi
+
+# ── Listing ─────────────────────────────────────────────────
+# Each moderator, and whether its authenticator is set up: one that is not
+# can still be claimed by whoever signs in first, until its day runs out.
+if $list; then
+  printf '%s' "SELECT u.email, a.name,
+                 moderator_enrolled(a.user_id, a.enrol_by)
+                   AND EXISTS (SELECT 1 FROM auth.mfa_factors f
+                                WHERE f.user_id = a.user_id AND f.factor_type = 'totp'
+                                  AND f.status = 'verified') AS set_up,
+                 a.enrol_by > now() AS waiting,
+                 to_char(a.enrol_by AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS enrol_by
+            FROM central_admins a JOIN auth.users u ON u.id = a.user_id
+           ORDER BY a.created_at;" | sql | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+if not isinstance(rows, list):
+    sys.exit(f"Could not list moderators: {rows}")
+if not rows:
+    print("No moderators.")
+for r in rows:
+    email, name, by = r["email"], r["name"], r["enrol_by"]
+    if r["set_up"]:
+        state = "authenticator set up"
+    elif r["waiting"]:
+        state = f"no authenticator yet, until {by} UTC"
+    else:
+        state = "no authenticator in its first day: not a moderator; remove and add again"
+    print(f"{email}  ({name})  {state}")'
   exit 0
 fi
 
