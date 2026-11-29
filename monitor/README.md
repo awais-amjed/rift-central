@@ -29,26 +29,33 @@ arrives silently. The email is what reaches a pocket.
 | realtime | `GET /realtime/v1/api/ping` |
 | functions | `GET /functions/v1/push_send` |
 
-Each must answer within 10 seconds. **Down** is three failed checks in a
-row, timed from the first, so a container restarting during a deploy says
-nothing. **Working again** is two good ones in a row, so a machine answering
-every other minute is reported down once.
+Each must answer within 10 seconds. **Down** is three failed checks among
+the last five, timed from the first of them: a container restarting during a
+deploy says nothing, and a central failing most checks with good answers
+between them is still caught. **Working again** is five good checks in a
+row, so a machine that keeps falling over is reported down once rather than
+down and up every few minutes. While it stays down, an email an hour says
+so again.
 
 At half past each hour it reads the newest object under `db/hourly/` in
 the backup bucket, through an R2 binding (nothing on the VPS changes), and
 writes when it is more than two hours old, when there is none, or when the
-bucket cannot be read, and again when a fresh one turns up. That catches
+bucket cannot be read twice in a row, and again when a fresh one turns up. That catches
 both failures above: a dump that never uploads, and a run that never
 starts. It does not see the storage sync that follows the dump.
 
-At 9 PM in Karachi it posts a short daily check to the channel only:
-whether central is up, how many of the day's checks failed, and when the
-newest backup landed. A quiet channel then means central is fine, not that
-the monitor stopped; a missing daily post means the monitor did.
+At 9 PM in Karachi it posts a short daily check to the channel: whether
+central is up, how many of the day's checks failed, and when the newest
+backup landed. A quiet channel then means central is fine, not that the
+monitor stopped; a missing daily post means the monitor did. It is emailed
+too while central is down.
 
-Each alert is said once, when the state changes. The state lives in one
-Durable Object, not KV: KV is eventually consistent, and a run elsewhere
-reading a minute-old count would double an alert or miss one.
+Each alert is said once, when the state changes, apart from the hourly
+reminder. An email Cloudflare did not accept is kept and tried again on
+every run for a day, since with central down the email is the alarm. The
+state lives in one Durable Object, not KV: KV is eventually consistent, and
+a run elsewhere reading a minute-old count would double an alert or miss
+one.
 
 The decisions are plain functions in `watch.mjs`; `node --test monitor/`
 runs their tests.

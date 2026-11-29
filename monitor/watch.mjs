@@ -2,17 +2,32 @@
 // given what it remembered and what it just saw, what it remembers now and
 // what, if anything, it says. Plain functions, so `node --test` runs them.
 //
-// It says something only when the answer changes. A single failed check is a
-// container restarting during a deploy, or a packet lost on the way; three in
-// a row, a minute apart, is central down. Coming back needs two good checks
-// in a row, so a machine that answers every other minute is reported down
-// once rather than every few minutes.
+// It says something when the answer changes, and again every hour while
+// central stays down. It decides over the last few checks rather than a run
+// of them: a single failed check is a container restarting during a deploy,
+// or a packet lost on the way, but three of the last five is central down,
+// whether they came in a row or between good answers (a container killed and
+// restarted, a gateway dropping most requests). Coming back needs five good
+// checks in a row, so a machine that keeps falling over is reported down once
+// and then reminded of, not down and up every few minutes.
 
+/** How many of the latest checks the decision looks at. */
+export const WINDOW = 5;
+
+/** Failed checks, among the last [WINDOW], that mean down. */
 export const DOWN_AFTER = 3;
-export const UP_AFTER = 2;
+
+/** Good checks in a row that mean working again. */
+export const UP_AFTER = 5;
+
+/** While down, an email this often says it still is. */
+export const REMIND_EVERY_MS = 60 * 60 * 1000;
 
 /** A dump is uploaded every hour; one older than this means one was missed. */
 export const BACKUP_STALE_MS = 2 * 60 * 60 * 1000;
+
+/** Failed reads of the bucket in a row before it counts as stale. */
+export const BACKUP_READ_STRIKES = 2;
 
 /**
  * One check of central. [failed] lists what did not answer, as
@@ -21,34 +36,40 @@ export const BACKUP_STALE_MS = 2 * 60 * 60 * 1000;
 export function stepCentral(state, failed, now) {
   const s = {
     down: false,
-    fails: 0,
+    recent: [],
     oks: 0,
-    firstFail: null,
     firstOk: null,
     downSince: null,
+    remindedAt: null,
     ...state,
   };
+  // When each of the last checks failed, or null for one that did not.
+  s.recent = [...s.recent, failed.length ? now : null].slice(-WINDOW);
   if (failed.length) {
     s.oks = 0;
     s.firstOk = null;
-    s.fails += 1;
-    if (s.fails === 1) s.firstFail = now;
-    if (!s.down && s.fails >= DOWN_AFTER) {
-      s.down = true;
-      s.downSince = s.firstFail;
-      return { state: s, alert: { kind: "down", since: s.downSince, failed } };
-    }
-    return { state: s, alert: null };
+  } else {
+    s.oks += 1;
+    if (s.oks === 1) s.firstOk = now;
   }
-  s.fails = 0;
-  s.firstFail = null;
-  s.oks += 1;
-  if (s.oks === 1) s.firstOk = now;
-  if (s.down && s.oks >= UP_AFTER) {
+  if (!s.down) {
+    const fails = s.recent.filter((at) => at !== null);
+    if (fails.length < DOWN_AFTER) return { state: s, alert: null };
+    s.down = true;
+    s.downSince = fails[0];
+    s.remindedAt = now;
+    return { state: s, alert: { kind: "down", since: s.downSince, failed } };
+  }
+  if (s.oks >= UP_AFTER) {
     const alert = { kind: "up", since: s.downSince, until: s.firstOk };
     s.down = false;
     s.downSince = null;
+    s.remindedAt = null;
     return { state: s, alert };
+  }
+  if (now - (s.remindedAt ?? s.downSince) >= REMIND_EVERY_MS) {
+    s.remindedAt = now;
+    return { state: s, alert: { kind: "still-down", since: s.downSince, failed } };
   }
   return { state: s, alert: null };
 }
@@ -57,9 +78,16 @@ export function stepCentral(state, failed, now) {
  * One look at the backups. [newest] is when the newest hourly dump was
  * uploaded (ms), null when there is none, or an Error when the bucket could
  * not be read. Says so once when they stop, and once when they start again.
+ * One failed read of the bucket is an R2 hiccup, not stopped backups.
  */
 export function stepBackups(state, newest, now) {
-  const s = { stale: false, ...state };
+  const s = { stale: false, unreadable: 0, ...state };
+  if (newest instanceof Error) {
+    s.unreadable += 1;
+    if (s.unreadable < BACKUP_READ_STRIKES) return { state: s, alert: null };
+  } else {
+    s.unreadable = 0;
+  }
   const fresh = typeof newest === "number" && now - newest <= BACKUP_STALE_MS;
   if (!fresh && !s.stale) {
     s.stale = true;
@@ -119,6 +147,14 @@ export function words(alert, now, timeZone) {
         text:
           `Central is down: api.joinrift.app hasn't answered since ` +
           `${at(alert.since)}.\n${alert.failed.join("\n")}`,
+      };
+    case "still-down":
+      return {
+        subject: "Central is still down",
+        text:
+          `Central is still down: api.joinrift.app hasn't answered since ` +
+          `${at(alert.since)}, ${span(now - alert.since)} ago.` +
+          alert.failed.map((line) => `\n${line}`).join(""),
       };
     case "up":
       return {

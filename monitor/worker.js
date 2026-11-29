@@ -26,6 +26,9 @@ const CHECKS = [
 
 const ANSWER_WITHIN_MS = 10_000;
 
+/** Each of these matches a line of `crons` in wrangler.toml exactly. */
+const MINUTE_CRON = "* * * * *";
+
 /** Once an hour, well after the backup at seven past has uploaded. */
 const BACKUP_CRON = "30 * * * *";
 
@@ -37,6 +40,13 @@ const DAILY_CRON = "0 16 * * *";
 
 /** The hourly dumps (stack/backup.sh): folder names readable, file names not. */
 const DUMPS = "db/hourly/";
+
+/**
+ * An email that was not accepted is tried again on each run for this long.
+ * The email is the alarm that wakes a phone while central is down, so one
+ * lost to a hiccup must not leave the next run quiet.
+ */
+const RETRY_EMAIL_MS = 24 * 60 * 60 * 1000;
 
 export default {
   async scheduled(event, env) {
@@ -65,13 +75,16 @@ export class Watch extends DurableObject {
     }
 
     if (cron === DAILY_CRON) {
+      // The day's count is taken before the bucket is listed: a minute's check
+      // that ran during that wait would land in a tally then deleted.
+      const tallied = await store.get("tally");
+      await store.delete("tally");
       alerts.push({
         kind: "daily",
-        tally: await store.get("tally"),
+        tally: tallied,
         central: await store.get("central"),
         newest: await newestDump(env),
       });
-      await store.delete("tally");
     } else if (cron === BACKUP_CRON) {
       const backups = stepBackups(
         await store.get("backups"),
@@ -80,22 +93,42 @@ export class Watch extends DurableObject {
       );
       await store.put("backups", backups.state);
       if (backups.alert) alerts.push(backups.alert);
-    } else {
+    } else if (cron === MINUTE_CRON) {
       const failed = await checkCentral(env);
       const central = stepCentral(await store.get("central"), failed, now);
       await store.put("central", central.state);
       await store.put("tally", tally(await store.get("tally"), failed, central.alert, now));
       if (central.alert) alerts.push(central.alert);
+    } else {
+      // A time changed in wrangler.toml and not here: that check has stopped.
+      console.error(`[monitor] no check runs on "${cron}"`);
+    }
+
+    // Taken out before sending, so a run that starts while these are under
+    // way does not send them a second time.
+    const retry = (await store.get("unsent")) ?? [];
+    await store.delete("unsent");
+    const unsent = [];
+    for (const held of retry) {
+      if (now - held.at > RETRY_EMAIL_MS) continue;
+      if (!(await emailOne(env, held.to, held.subject, held.text))) unsent.push(held);
     }
 
     for (const alert of alerts) {
       const message = words(alert, now, zone);
       console.log(`[monitor] ${message.text}`);
-      // The daily post is for the channel; an inbox hears only of changes.
-      await Promise.all([
+      // The daily post is for the channel; an inbox hears of changes, and of
+      // the day only while central is down.
+      const mailed = alert.kind !== "daily" || alert.central?.down;
+      const [, failed] = await Promise.all([
         post(env, message),
-        alert.kind === "daily" ? null : email(env, message),
+        mailed ? email(env, message) : [],
       ]);
+      for (const to of failed) unsent.push({ to, ...message, at: now });
+    }
+
+    if (unsent.length) {
+      await store.put("unsent", [...((await store.get("unsent")) ?? []), ...unsent]);
     }
   }
 }
@@ -159,20 +192,25 @@ async function post(env, { text }) {
       console.error(`[monitor] webhook refused: ${reply.error ?? response.status}`);
     }
   } catch (e) {
-    console.error(`[monitor] webhook unreachable: ${e.message}`);
+    // The name only: a fetch of a malformed URL puts the URL in its message,
+    // and the URL is the secret.
+    console.error(`[monitor] webhook unreachable: ${e.name}`);
   }
 }
 
 /**
  * An email to each address in ALERT_TO (comma-separated), through Cloudflare
  * Email Routing, which sends only to addresses verified on the account, from
- * one on a zone it routes for, and to one recipient per message.
+ * one on a zone it routes for, and to one recipient per message. Returns the
+ * addresses it was not accepted for.
  */
 async function email(env, { subject, text }) {
   const to = (env.ALERT_TO ?? "").split(",").map((a) => a.trim()).filter(Boolean);
-  await Promise.all(to.map((address) => emailOne(env, address, subject, text)));
+  const sent = await Promise.all(to.map((address) => emailOne(env, address, subject, text)));
+  return to.filter((_, i) => !sent[i]);
 }
 
+/** Whether Email Routing took the message. */
 async function emailOne(env, to, subject, text) {
   const raw = [
     `From: Rift monitor <${env.ALERT_FROM}>`,
@@ -184,12 +222,16 @@ async function emailOne(env, to, subject, text) {
     "Content-Type: text/plain; charset=utf-8",
     "Content-Transfer-Encoding: 8bit",
     "",
-    text,
+    // Every line ends CRLF on the wire, the body's too; a bare LF is not
+    // legal there and some servers refuse the message over it.
+    text.replace(/\r?\n/g, "\r\n"),
     "",
   ].join("\r\n");
   try {
     await env.EMAIL.send(new EmailMessage(env.ALERT_FROM, to, raw));
+    return true;
   } catch (e) {
     console.error(`[monitor] email to one address not sent: ${e.message}`);
+    return false;
   }
 }
