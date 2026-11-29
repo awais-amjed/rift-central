@@ -80,6 +80,17 @@ CREATE TABLE IF NOT EXISTS auth.sessions (
   updated_at   TIMESTAMPTZ DEFAULT now(),
   refreshed_at TIMESTAMP
 );
+-- GoTrue's authenticators, as far as 030 reads them: whose, which kind,
+-- whether set up, and when. Text here where GoTrue has enums; a comparison
+-- with a literal reads the same on both.
+CREATE TABLE IF NOT EXISTS auth.mfa_factors (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id     UUID NOT NULL,
+  factor_type TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 -- GoTrue's record of sign-ins, which 015 empties and prunes.
 CREATE TABLE IF NOT EXISTS auth.audit_log_entries (
   instance_id UUID,

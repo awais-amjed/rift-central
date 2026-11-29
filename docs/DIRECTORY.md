@@ -64,12 +64,17 @@ backups. So it has a report button and moderators.
   per listing, twenty a day.
 - **Moderators work on the admin site** (on its own domain), never
   in the app. There they see each reported listing with its reports, what it
-  said when reported, and who published it.
+  said when each was filed (name, description, icon, a bot's source), and who
+  published it. An icon a report names is kept while the report is open, even
+  after the owner swaps it (`expired_directory_icons` passes it over).
 - **Hide** takes a listing out of everyone's browse, drops its icon (the
   nightly sweep deletes the bytes) and closes its reports. The owner still sees
   the listing and the reason, and republishing does not bring it back. A
   moderator can show it again.
-- **Keep it up** closes the reports and leaves the listing.
+- **Keep it up** closes the reports the moderator was shown and leaves the
+  listing. A report filed after the page loaded, or one a reporter changed
+  since, stays open (`moderation_dismiss` takes the ids and the newest time
+  shown).
 - **Ban** stops an account publishing and hides everything it has listed.
   Lifting a ban restores publishing but not the listings; each comes back by
   hand.
@@ -94,7 +99,20 @@ with a password and no profile, listed in `central_admins`; a trigger stops a
 Rift account becoming one and stops one claiming a handle. Every moderation
 function also requires the session's second factor (`aal2`), so the admin site
 makes a new moderator set up an authenticator app on first sign-in, and a
-password alone reaches nothing.
+password alone reaches nothing once one is set up.
+
+**Until then the password is the only factor**, and so is the account's
+mailbox: Auth sends recovery and sign-in links to any account, and either gives
+an `aal1` session that could set up an authenticator of its own. So a new
+moderator has a day (`central_admins.enrol_by`): an authenticator set up later
+does not count, `moderator_name()` answers nothing and every moderation call is
+refused. `add_admin.sh --list` shows whose is set up.
+
+**A moderator session ends twelve hours after its code** (`moderator_code_hours`).
+The `totp` entry in the token's `amr` claim carries the time the code was
+checked, and refreshing the token keeps it (verified Nov 29 on the local stack),
+so `is_central_admin()` refuses a session past it however long the browser kept
+it. The site's 30-minute idle limit is the page's own, on top.
 
 **Five wrong codes lock the second factor for fifteen minutes**, the right
 code included, and sign the account out everywhere. Supabase Auth's own limit

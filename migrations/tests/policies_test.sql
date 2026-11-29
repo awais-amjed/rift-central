@@ -2082,6 +2082,26 @@ INSERT INTO auth.users (id) VALUES
   ('cccc0000-0000-4000-8000-0000000000e1');
 INSERT INTO central_admins (user_id, name) VALUES
   ('cccc0000-0000-4000-8000-0000000000e1', 'Erin');
+-- Her authenticator, set up the day she was made (030).
+INSERT INTO auth.mfa_factors (user_id, factor_type, status) VALUES
+  ('cccc0000-0000-4000-8000-0000000000e1', 'totp', 'verified');
+
+-- A moderator's token as Auth signs one after a code: `aal2`, and the code's
+-- time in `amr`, [p_code_age] ago. Outside `public`, so the check for
+-- anything reachable that nobody granted does not see it.
+CREATE SCHEMA rift_test;
+GRANT USAGE ON SCHEMA rift_test TO authenticated;
+CREATE FUNCTION rift_test.moderator_claims(p_sub UUID, p_code_age INTERVAL DEFAULT '0')
+  RETURNS TEXT LANGUAGE sql STABLE AS $f$
+  SELECT jsonb_build_object(
+    'sub', p_sub, 'role', 'authenticated', 'aal', 'aal2',
+    'amr', jsonb_build_array(
+      jsonb_build_object('method', 'password',
+                         'timestamp', extract(epoch FROM now() - p_code_age)::bigint),
+      jsonb_build_object('method', 'totp',
+                         'timestamp', extract(epoch FROM now() - p_code_age)::bigint)))::text
+$f$;
+GRANT EXECUTE ON FUNCTION rift_test.moderator_claims(UUID, INTERVAL) TO authenticated;
 
 DO $$
 BEGIN
@@ -2194,7 +2214,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
   '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal1"}', true); END $$;
@@ -2219,7 +2239,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 
 DO $$
 DECLARE
@@ -2255,7 +2275,14 @@ BEGIN
 
   PERFORM moderation_set_hidden('server', 'dddd0000-0000-4000-8000-000000000001',
                                 TRUE, 'Hateful name');
-  PERFORM moderation_dismiss('bot', 'dddd0000-0000-4000-8000-000000000003');
+  -- What the bot's card showed: its reports, and the newest of them.
+  SELECT i INTO v_item FROM jsonb_array_elements(v_queue) i
+   WHERE i -> 'listing' ->> 'kind' = 'bot';
+  IF moderation_dismiss('bot', 'dddd0000-0000-4000-8000-000000000003',
+       ARRAY(SELECT (r ->> 'id')::uuid FROM jsonb_array_elements(v_item -> 'reports') r),
+       (v_item -> 'reports' -> 0 ->> 'created_at')::timestamptz) <> 0 THEN
+    RAISE EXCEPTION 'FAIL: dismissing what was shown left a report open';
+  END IF;
 
   IF jsonb_array_length(moderation_queue()) <> 0 THEN
     RAISE EXCEPTION 'FAIL: hiding and dismissing left reports open';
@@ -2269,6 +2296,200 @@ BEGIN
   END IF;
   RAISE NOTICE 'ok  a moderator reads the queue, hides, and dismisses';
 END $$;
+
+-- ── 030: how long a moderator session lasts, a new moderator's day, and
+-- what "Keep it up" closes ───────────────────────────────────────────
+
+DO $$
+BEGIN
+  PERFORM set_config('request.jwt.claims',
+    rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1', '13 hours'), true);
+  IF is_central_admin() THEN
+    RAISE EXCEPTION 'FAIL: a code from 13 hours ago still moderates';
+  END IF;
+  BEGIN
+    PERFORM moderation_queue();
+    RAISE EXCEPTION 'FAIL: a session past its hours read the queue';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'not_a_moderator' THEN RAISE; END IF;
+  END;
+  PERFORM set_config('request.jwt.claims',
+    rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1', '11 hours'), true);
+  IF NOT is_central_admin() THEN
+    RAISE EXCEPTION 'FAIL: a code from 11 hours ago no longer moderates';
+  END IF;
+  -- An `aal2` token with no code in it, or one shaped wrongly, is a no and
+  -- never an error.
+  PERFORM set_config('request.jwt.claims',
+    '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true);
+  IF is_central_admin() THEN
+    RAISE EXCEPTION 'FAIL: an aal2 token without its code''s time moderates';
+  END IF;
+  PERFORM set_config('request.jwt.claims',
+    '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2",'
+    '"amr":[1,"totp",{"method":"totp","timestamp":"soon"},{"method":"password","timestamp":9999999999}]}',
+    true);
+  IF is_central_admin() THEN
+    RAISE EXCEPTION 'FAIL: a malformed amr moderates';
+  END IF;
+  RAISE NOTICE 'ok  a moderator session ends twelve hours after its code';
+END $$;
+
+RESET ROLE;
+-- Fay was made two days ago and never set up an authenticator; Gus an hour
+-- ago, and has not yet.
+INSERT INTO auth.users (id) VALUES
+  ('cccc0000-0000-4000-8000-0000000000f1'), ('cccc0000-0000-4000-8000-0000000000f2');
+INSERT INTO central_admins (user_id, name, created_at, enrol_by) VALUES
+  ('cccc0000-0000-4000-8000-0000000000f1', 'Fay', now() - INTERVAL '2 days', now() - INTERVAL '1 day'),
+  ('cccc0000-0000-4000-8000-0000000000f2', 'Gus', now() - INTERVAL '1 hour', now() + INTERVAL '23 hours');
+SET LOCAL ROLE authenticated;
+
+DO $$
+BEGIN
+  PERFORM set_config('request.jwt.claims',
+    '{"sub":"cccc0000-0000-4000-8000-0000000000f1","role":"authenticated","aal":"aal1"}', true);
+  IF moderator_name() IS NOT NULL THEN
+    RAISE EXCEPTION 'FAIL: a moderator past their day with no authenticator is still one';
+  END IF;
+  PERFORM set_config('request.jwt.claims',
+    '{"sub":"cccc0000-0000-4000-8000-0000000000f2","role":"authenticated","aal":"aal1"}', true);
+  IF moderator_name() IS DISTINCT FROM 'Gus' THEN
+    RAISE EXCEPTION 'FAIL: a new moderator cannot reach the authenticator set-up';
+  END IF;
+END $$;
+
+-- Both set one up now: in time for Gus, too late for Fay.
+RESET ROLE;
+INSERT INTO auth.mfa_factors (user_id, factor_type, status) VALUES
+  ('cccc0000-0000-4000-8000-0000000000f1', 'totp', 'verified'),
+  ('cccc0000-0000-4000-8000-0000000000f2', 'totp', 'verified');
+SET LOCAL ROLE authenticated;
+
+DO $$
+BEGIN
+  PERFORM set_config('request.jwt.claims',
+    rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000f1'), true);
+  IF is_central_admin() OR moderator_name() IS NOT NULL THEN
+    RAISE EXCEPTION 'FAIL: an authenticator set up after the deadline made a moderator';
+  END IF;
+  PERFORM set_config('request.jwt.claims',
+    rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000f2'), true);
+  IF NOT is_central_admin() THEN
+    RAISE EXCEPTION 'FAIL: a moderator who set up in time does not moderate';
+  END IF;
+  RAISE NOTICE 'ok  a new moderator has a day to set up an authenticator';
+END $$;
+
+-- Carol reports too, so a report can arrive while a card is on screen.
+RESET ROLE;
+DELETE FROM central_admins
+ WHERE user_id IN ('cccc0000-0000-4000-8000-0000000000f1', 'cccc0000-0000-4000-8000-0000000000f2');
+INSERT INTO auth.users (id) VALUES ('cccc0000-0000-4000-8000-0000000000c3');
+INSERT INTO users (id, handle, chat_public_key, signing_public_key) VALUES
+  ('cccc0000-0000-4000-8000-0000000000c3', 'carol_test', 'chat-carol', 'sign-carol');
+SET LOCAL ROLE authenticated;
+
+DO $$ BEGIN PERFORM set_config('request.jwt.claims',
+  '{"sub":"cccc0000-0000-4000-8000-000000000002","role":"authenticated"}', true); END $$;
+DO $$ BEGIN
+  PERFORM report_listing('bot', 'dddd0000-0000-4000-8000-000000000003', 'spam', NULL);
+END $$;
+
+-- Everything in this transaction happens at one `now()`, so the report is
+-- moved back a minute: the moderator's page loaded after it.
+RESET ROLE;
+UPDATE directory_reports SET created_at = now() - INTERVAL '1 minute'
+ WHERE resolved_at IS NULL;
+SET LOCAL ROLE authenticated;
+
+DO $$
+DECLARE v JSONB;
+BEGIN
+  PERFORM set_config('request.jwt.claims',
+    rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true);
+  SELECT i INTO v FROM jsonb_array_elements(moderation_queue()) i
+   WHERE i -> 'listing' ->> 'id' = 'dddd0000-0000-4000-8000-000000000003';
+  PERFORM set_config('rift_test.shown_ids',
+    (SELECT string_agg(r ->> 'id', ',') FROM jsonb_array_elements(v -> 'reports') r), true);
+  PERFORM set_config('rift_test.shown_at', v -> 'reports' -> 0 ->> 'created_at', true);
+  -- While the card is read: Bob reports it again, as something worse, and
+  -- Carol reports it for the first time.
+  PERFORM set_config('request.jwt.claims',
+    '{"sub":"cccc0000-0000-4000-8000-000000000002","role":"authenticated"}', true);
+  PERFORM report_listing('bot', 'dddd0000-0000-4000-8000-000000000003', 'illegal', 'worse');
+  PERFORM set_config('request.jwt.claims',
+    '{"sub":"cccc0000-0000-4000-8000-0000000000c3","role":"authenticated"}', true);
+  PERFORM report_listing('bot', 'dddd0000-0000-4000-8000-000000000003', 'hate', NULL);
+END $$;
+
+-- The reported icon: an old object no listing names any more, which Carol's
+-- snapshot names.
+RESET ROLE;
+INSERT INTO storage.objects (bucket_id, name, created_at) VALUES
+  ('directory-icons', 'cccc0000-0000-4000-8000-0000000000c3/reported-icon', now() - INTERVAL '2 hours');
+UPDATE directory_reports
+   SET snapshot = snapshot || '{"icon_path":"cccc0000-0000-4000-8000-0000000000c3/reported-icon"}'
+ WHERE reporter_id = 'cccc0000-0000-4000-8000-0000000000c3' AND resolved_at IS NULL;
+DO $$
+BEGIN
+  IF 'cccc0000-0000-4000-8000-0000000000c3/reported-icon' IN (SELECT expired_directory_icons()) THEN
+    RAISE EXCEPTION 'FAIL: the sweep takes an icon an open report names';
+  END IF;
+END $$;
+SET LOCAL ROLE authenticated;
+
+DO $$
+DECLARE
+  v_left INTEGER;
+  v      JSONB;
+BEGIN
+  PERFORM set_config('request.jwt.claims',
+    rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true);
+  BEGIN
+    PERFORM moderation_dismiss('bot', 'dddd0000-0000-4000-8000-000000000003', '{}', now());
+    RAISE EXCEPTION 'FAIL: Keep it up with no reports named was accepted';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'no_reports_given' THEN RAISE; END IF;
+  END;
+  v_left := moderation_dismiss('bot', 'dddd0000-0000-4000-8000-000000000003',
+              string_to_array(current_setting('rift_test.shown_ids'), ',')::uuid[],
+              current_setting('rift_test.shown_at')::timestamptz);
+  IF v_left <> 2 THEN
+    RAISE EXCEPTION 'FAIL: Keep it up closed reports the moderator was not shown (% left)', v_left;
+  END IF;
+  SELECT i INTO v FROM jsonb_array_elements(moderation_queue()) i
+   WHERE i -> 'listing' ->> 'id' = 'dddd0000-0000-4000-8000-000000000003';
+  IF v -> 'reports' -> 0 ->> 'reason' NOT IN ('illegal', 'hate')
+     OR jsonb_array_length(v -> 'reports') <> 2 THEN
+    RAISE EXCEPTION 'FAIL: the queue does not show the two reports left open: %', v;
+  END IF;
+  v_left := moderation_dismiss('bot', 'dddd0000-0000-4000-8000-000000000003',
+              ARRAY(SELECT (r ->> 'id')::uuid FROM jsonb_array_elements(v -> 'reports') r),
+              (v -> 'reports' -> 0 ->> 'created_at')::timestamptz);
+  IF v_left <> 0 THEN
+    RAISE EXCEPTION 'FAIL: dismissing what was shown left % open', v_left;
+  END IF;
+  RAISE NOTICE 'ok  Keep it up closes only the reports the moderator was shown';
+END $$;
+
+RESET ROLE;
+DO $$
+BEGIN
+  IF 'cccc0000-0000-4000-8000-0000000000c3/reported-icon' NOT IN (SELECT expired_directory_icons()) THEN
+    RAISE EXCEPTION 'FAIL: a reported icon outlives its report';
+  END IF;
+  RAISE NOTICE 'ok  the sweep keeps a reported icon until its report is closed';
+END $$;
+DELETE FROM storage.objects WHERE name = 'cccc0000-0000-4000-8000-0000000000c3/reported-icon';
+-- Bob's report here is not one the quota test further down counts on.
+DELETE FROM directory_reports
+ WHERE reporter_id = 'cccc0000-0000-4000-8000-000000000002' AND details = 'worse';
+DELETE FROM users WHERE id = 'cccc0000-0000-4000-8000-0000000000c3';
+DELETE FROM auth.users
+ WHERE id IN ('cccc0000-0000-4000-8000-0000000000c3', 'cccc0000-0000-4000-8000-0000000000f1',
+              'cccc0000-0000-4000-8000-0000000000f2');
+SET LOCAL ROLE authenticated;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
   '{"sub":"cccc0000-0000-4000-8000-000000000002","role":"authenticated"}', true); END $$;
@@ -2321,7 +2542,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 
 DO $$
 BEGIN
@@ -2364,7 +2585,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 
 DO $$
 BEGIN
@@ -2647,7 +2868,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 DO $$
 DECLARE
   v_id   TEXT := current_setting('test.bug_report');
@@ -2729,7 +2950,7 @@ BEGIN
   END;
 END $$;
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 DO $$
 DECLARE
   v_ids  UUID[];
@@ -2831,7 +3052,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 DO $$
 DECLARE
   v_list  JSONB := moderation_accounts();
@@ -2876,7 +3097,7 @@ VALUES ('eeee0000-0000-4000-8000-000000000001', 'https://mallory.example.com',
         'eeee0000-0000-4000-8000-0000000000a1', 'code', 'Bad Place');
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 SET LOCAL ROLE authenticated;
 SELECT moderation_set_banned('eeee0000-0000-4000-8000-000000000001', TRUE, 'Scam listings');
 
@@ -2962,7 +3183,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 DO $$
 DECLARE v_marks JSONB := moderation_ban_marks();
 BEGIN
@@ -3542,7 +3763,7 @@ BEGIN
   END;
 
   PERFORM set_config('request.jwt.claims',
-    '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true);
+    rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true);
   IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(moderation_push_relays()) r
                   WHERE (r ->> 'id')::uuid = (SELECT id FROM relay_017)
                     AND r ->> 'owner_handle' = 'fay_test') THEN
@@ -3916,7 +4137,7 @@ BEGIN
 END $$;
 
 DO $$ BEGIN PERFORM set_config('request.jwt.claims',
-  '{"sub":"cccc0000-0000-4000-8000-0000000000e1","role":"authenticated","aal":"aal2"}', true); END $$;
+  rift_test.moderator_claims('cccc0000-0000-4000-8000-0000000000e1'), true); END $$;
 DO $$
 DECLARE
   v_all   JSONB := moderation_accounts();
