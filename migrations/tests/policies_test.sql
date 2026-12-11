@@ -4499,17 +4499,25 @@ BEGIN
      OR NOT (v_ch->'deleted') @> '[{"peer_id":"03100000-0000-4000-8000-00000000000a","id":3101}]' THEN
     RAISE EXCEPTION 'FAIL: the other person was not told of a delete: %', v_ch;
   END IF;
-  IF NOT (v_ch->'oldest') @> '[{"peer_id":"03100000-0000-4000-8000-00000000000a"}]' THEN
-    RAISE EXCEPTION 'FAIL: the conversation''s oldest message was not given';
+  -- The cap took 3103, 3104, 3103001 and 3103002: 3103003 is the oldest left.
+  IF NOT (v_ch->'oldest') @> '[{"peer_id":"03100000-0000-4000-8000-00000000000a","id":3103003}]' THEN
+    RAISE EXCEPTION 'FAIL: the conversation''s oldest message was wrong: %', v_ch->'oldest';
   END IF;
-  IF dm_ids_present('03100000-0000-4000-8000-00000000000a', 3200000, 3200010) IS DISTINCT FROM ARRAY[3200002]::bigint[] THEN
-    RAISE EXCEPTION 'FAIL: dm_ids_present gave %', dm_ids_present('03100000-0000-4000-8000-00000000000a', 3200000, 3200010);
+  IF dm_ids_present('03100000-0000-4000-8000-00000000000a', ARRAY[3101, 3103, 3200002]::bigint[])
+     IS DISTINCT FROM ARRAY[3200002]::bigint[] THEN
+    RAISE EXCEPTION 'FAIL: dm_ids_present did not answer what still exists';
   END IF;
   BEGIN
-    PERFORM dm_ids_present('03100000-0000-4000-8000-00000000000a', 1, 9000);
-    RAISE EXCEPTION 'FAIL: a range wider than 5000 ids was answered';
+    PERFORM dm_ids_present('03100000-0000-4000-8000-00000000000a',
+                           (SELECT array_agg(g)::bigint[] FROM generate_series(1, 5001) g));
+    RAISE EXCEPTION 'FAIL: more than 5000 ids were answered';
   EXCEPTION WHEN invalid_parameter_value THEN NULL;
   END;
+  IF NOT (dm_changes_since(now() - interval '1 hour', 0, 1)->>'last')::bigint > 0
+     OR jsonb_array_length(dm_changes_since(now() - interval '1 hour',
+          (dm_changes_since(now() - interval '1 hour', 0, 1)->>'last')::bigint, 1)->'deleted') <> 0 THEN
+    RAISE EXCEPTION 'FAIL: paging past the only delete gave it again';
+  END IF;
   UPDATE dm_messages SET ciphertext = 'y' WHERE id = 3200002;
   RESET ROLE;
   -- Bo could not edit Ann's message; Ann can.
@@ -4517,7 +4525,13 @@ BEGIN
   SET LOCAL ROLE authenticated;
   UPDATE dm_messages SET ciphertext = 'y' WHERE id = 3200002;
   IF NOT EXISTS (SELECT 1 FROM dm_edited_since(now() - interval '1 hour') WHERE id = 3200002) THEN
-    RAISE EXCEPTION 'FAIL: an edit was not given to its own conversation';
+    RAISE EXCEPTION 'FAIL: an edit was not given to its sender';
+  END IF;
+  RESET ROLE;
+  PERFORM set_config('request.jwt.claims', v_bo, true);
+  SET LOCAL ROLE authenticated;
+  IF NOT EXISTS (SELECT 1 FROM dm_edited_since(now() - interval '1 hour') WHERE id = 3200002) THEN
+    RAISE EXCEPTION 'FAIL: an edit was not given to the other person';
   END IF;
   IF NOT (dm_changes_since(NULL)->>'stale')::boolean
      OR NOT (dm_changes_since(now() - interval '91 days')->>'stale')::boolean THEN
@@ -4532,7 +4546,7 @@ BEGIN
   IF v_ch::text LIKE '%3101%' OR jsonb_array_length(v_ch->'oldest') <> 0 THEN
     RAISE EXCEPTION 'FAIL: a third person was told of a conversation: %', v_ch;
   END IF;
-  IF cardinality(COALESCE(dm_ids_present('03100000-0000-4000-8000-00000000000a', 3200000, 3200010), '{}')) <> 0 THEN
+  IF cardinality(dm_ids_present('03100000-0000-4000-8000-00000000000a', ARRAY[3200002]::bigint[])) <> 0 THEN
     RAISE EXCEPTION 'FAIL: a third person learned which DMs exist';
   END IF;
   IF EXISTS (SELECT 1 FROM dm_edited_since(now() - interval '1 hour') WHERE id = 3200002) THEN
@@ -4540,9 +4554,9 @@ BEGIN
   END IF;
   RESET ROLE;
 
-  IF has_function_privilege('anon', 'dm_changes_since(timestamptz)', 'EXECUTE')
+  IF has_function_privilege('anon', 'dm_changes_since(timestamptz, bigint, integer)', 'EXECUTE')
      OR has_function_privilege('anon', 'dm_edited_since(timestamptz, bigint, integer)', 'EXECUTE')
-     OR has_function_privilege('anon', 'dm_ids_present(uuid, bigint, bigint)', 'EXECUTE')
+     OR has_function_privilege('anon', 'dm_ids_present(uuid, bigint[])', 'EXECUTE')
      OR has_function_privilege('authenticated', 'dm_retention()', 'EXECUTE') THEN
     RAISE EXCEPTION 'FAIL: the changes are reachable by someone they are not for';
   END IF;
