@@ -298,12 +298,13 @@ Applied in order. Steps 4 and 5 depend on the function URLs from step 2.
 `pg_cron` are created by the migrations themselves (001 and 006), so nothing
 has to be enabled in the dashboard first. `pg_cron` only installs into the
 database named by `cron.database_name`, which is `postgres` on a stock
-project — the two scheduled jobs will not exist if it is not.
+project — the scheduled jobs will not exist if it is not.
 
 ```sql
 select jobname, schedule, active from cron.job;
 -- central-dm-retention        17 3 * * *   t
 -- central-dm-attachment-sweep 47 3 * * *   t
+-- central-tombstone-sweep     41 4 * * *   t
 ```
 
 ### 2. The edge functions

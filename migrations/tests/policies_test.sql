@@ -4412,4 +4412,145 @@ BEGIN
 END $$;
 RESET ROLE;
 
+-- ============================================================
+-- Deleted DMs are logged for the two devices to follow (031)
+-- ============================================================
+-- A device keeps a searchable copy of what it has read, and has to drop a
+-- message its sender took back, however long it was away. The send_dm cap,
+-- the 30-day retention and an account going do not write to the log.
+INSERT INTO auth.users (id) VALUES
+  ('03100000-0000-4000-8000-00000000000a'),
+  ('03100000-0000-4000-8000-00000000000b'),
+  ('03100000-0000-4000-8000-00000000000c'),
+  ('03100000-0000-4000-8000-00000000000d');
+INSERT INTO users (id, handle, chat_public_key, signing_public_key) VALUES
+  ('03100000-0000-4000-8000-00000000000a', 'ts_ann', 'c', 's'),
+  ('03100000-0000-4000-8000-00000000000b', 'ts_bo',  'c', 's'),
+  ('03100000-0000-4000-8000-00000000000c', 'ts_cy',  'c', 's'),
+  ('03100000-0000-4000-8000-00000000000d', 'ts_di',  'c', 's');
+INSERT INTO friendships (low_id, high_id, requester_id, status) VALUES
+  ('03100000-0000-4000-8000-00000000000a', '03100000-0000-4000-8000-00000000000b',
+   '03100000-0000-4000-8000-00000000000a', 'accepted');
+-- Written as nobody, or attest_dm stamps the last block's login as sender.
+SELECT set_config('request.jwt.claims', '', true);
+-- Ann and Bo's conversation, at the 500 send_dm keeps, from two days back so
+-- the daily quota does not count them. 3101 is Ann's to delete and 3200002
+-- hers to keep; the cap will take 3103 and 3104, the oldest.
+INSERT INTO dm_messages (id, sender_id, recipient_id, ciphertext, nonce, signature, key_version, created_at)
+SELECT 3103000 + g, '03100000-0000-4000-8000-00000000000b', '03100000-0000-4000-8000-00000000000a',
+       'x', 'n', 's', 1, now() - interval '2 days'
+  FROM generate_series(1, 498) g;
+INSERT INTO dm_messages (id, sender_id, recipient_id, ciphertext, nonce, signature, key_version, created_at) VALUES
+  (3101, '03100000-0000-4000-8000-00000000000a', '03100000-0000-4000-8000-00000000000b', 'x', 'n', 's', 1, now() - interval '2 days'),
+  (3200002, '03100000-0000-4000-8000-00000000000a', '03100000-0000-4000-8000-00000000000b', 'x', 'n', 's', 1, now() - interval '2 days'),
+  (3103, '03100000-0000-4000-8000-00000000000b', '03100000-0000-4000-8000-00000000000a', 'x', 'n', 's', 1, now() - interval '3 days'),
+  (3104, '03100000-0000-4000-8000-00000000000b', '03100000-0000-4000-8000-00000000000a', 'x', 'n', 's', 1, now() - interval '3 days'),
+  (3105, '03100000-0000-4000-8000-00000000000d', '03100000-0000-4000-8000-00000000000a', 'x', 'n', 's', 1, now() - interval '1 day');
+-- So what send_dm writes is newer than all of it.
+SELECT setval('dm_messages_id_seq', 4000000);
+
+DO $$
+DECLARE
+  v_ann CONSTANT TEXT := '{"sub":"03100000-0000-4000-8000-00000000000a","role":"authenticated"}';
+  v_bo  CONSTANT TEXT := '{"sub":"03100000-0000-4000-8000-00000000000b","role":"authenticated"}';
+  v_cy  CONSTANT TEXT := '{"sub":"03100000-0000-4000-8000-00000000000c","role":"authenticated"}';
+  v_ch  JSONB;
+BEGIN
+  -- Ann takes one back.
+  PERFORM set_config('request.jwt.claims', v_ann, true);
+  SET LOCAL ROLE authenticated;
+  DELETE FROM dm_messages WHERE id = 3101;
+  -- Her next three bring the conversation past 500, and the cap takes the
+  -- oldest, 3103 and 3104 among them: quietly.
+  PERFORM send_dm('03100000-0000-4000-8000-00000000000b', 'x', 'n', 's', 1);
+  PERFORM send_dm('03100000-0000-4000-8000-00000000000b', 'x', 'n', 's', 1);
+  PERFORM send_dm('03100000-0000-4000-8000-00000000000b', 'x', 'n', 's', 1);
+  RESET ROLE;
+  IF EXISTS (SELECT 1 FROM dm_messages WHERE id = 3103) THEN
+    RAISE EXCEPTION 'FAIL: the fixture did not reach send_dm''s cap';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM dm_tombstones WHERE message_id = 3101
+                  AND dm_low = '03100000-0000-4000-8000-00000000000a'
+                  AND dm_high = '03100000-0000-4000-8000-00000000000b') THEN
+    RAISE EXCEPTION 'FAIL: a sender''s delete was not logged under its pair';
+  END IF;
+  IF EXISTS (SELECT 1 FROM dm_tombstones WHERE message_id IN (3103, 3104)) THEN
+    RAISE EXCEPTION 'FAIL: send_dm''s cap was logged as a delete';
+  END IF;
+
+  -- The nightly retention, and an account going.
+  PERFORM set_config('request.jwt.claims', '', true);
+  INSERT INTO dm_messages (id, sender_id, recipient_id, ciphertext, nonce, signature, key_version, created_at) VALUES
+    (3106, '03100000-0000-4000-8000-00000000000b', '03100000-0000-4000-8000-00000000000a', 'x', 'n', 's', 1, now() - interval '31 days');
+  PERFORM dm_retention();
+  DELETE FROM users WHERE id = '03100000-0000-4000-8000-00000000000d';
+  IF EXISTS (SELECT 1 FROM dm_messages WHERE id IN (3105, 3106)) THEN
+    RAISE EXCEPTION 'FAIL: the fixture''s retention or account delete did not happen';
+  END IF;
+  IF EXISTS (SELECT 1 FROM dm_tombstones WHERE message_id IN (3105, 3106)) THEN
+    RAISE EXCEPTION 'FAIL: retention or an account going was logged as a delete';
+  END IF;
+
+  -- Bo is told, by peer.
+  PERFORM set_config('request.jwt.claims', v_bo, true);
+  SET LOCAL ROLE authenticated;
+  v_ch := dm_changes_since(now() - interval '1 hour');
+  IF (v_ch->>'stale')::boolean
+     OR NOT (v_ch->'deleted') @> '[{"peer_id":"03100000-0000-4000-8000-00000000000a","id":3101}]' THEN
+    RAISE EXCEPTION 'FAIL: the other person was not told of a delete: %', v_ch;
+  END IF;
+  IF NOT (v_ch->'oldest') @> '[{"peer_id":"03100000-0000-4000-8000-00000000000a"}]' THEN
+    RAISE EXCEPTION 'FAIL: the conversation''s oldest message was not given';
+  END IF;
+  IF dm_ids_present('03100000-0000-4000-8000-00000000000a', 3200000, 3200010) IS DISTINCT FROM ARRAY[3200002]::bigint[] THEN
+    RAISE EXCEPTION 'FAIL: dm_ids_present gave %', dm_ids_present('03100000-0000-4000-8000-00000000000a', 3200000, 3200010);
+  END IF;
+  BEGIN
+    PERFORM dm_ids_present('03100000-0000-4000-8000-00000000000a', 1, 9000);
+    RAISE EXCEPTION 'FAIL: a range wider than 5000 ids was answered';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+  UPDATE dm_messages SET ciphertext = 'y' WHERE id = 3200002;
+  RESET ROLE;
+  -- Bo could not edit Ann's message; Ann can.
+  PERFORM set_config('request.jwt.claims', v_ann, true);
+  SET LOCAL ROLE authenticated;
+  UPDATE dm_messages SET ciphertext = 'y' WHERE id = 3200002;
+  IF NOT EXISTS (SELECT 1 FROM dm_edited_since(now() - interval '1 hour') WHERE id = 3200002) THEN
+    RAISE EXCEPTION 'FAIL: an edit was not given to its own conversation';
+  END IF;
+  IF NOT (dm_changes_since(NULL)->>'stale')::boolean
+     OR NOT (dm_changes_since(now() - interval '91 days')->>'stale')::boolean THEN
+    RAISE EXCEPTION 'FAIL: a first or too-old catch-up was not stale';
+  END IF;
+  RESET ROLE;
+
+  -- Cy is in neither, and hears nothing.
+  PERFORM set_config('request.jwt.claims', v_cy, true);
+  SET LOCAL ROLE authenticated;
+  v_ch := dm_changes_since(now() - interval '1 hour');
+  IF v_ch::text LIKE '%3101%' OR jsonb_array_length(v_ch->'oldest') <> 0 THEN
+    RAISE EXCEPTION 'FAIL: a third person was told of a conversation: %', v_ch;
+  END IF;
+  IF cardinality(COALESCE(dm_ids_present('03100000-0000-4000-8000-00000000000a', 3200000, 3200010), '{}')) <> 0 THEN
+    RAISE EXCEPTION 'FAIL: a third person learned which DMs exist';
+  END IF;
+  IF EXISTS (SELECT 1 FROM dm_edited_since(now() - interval '1 hour') WHERE id = 3200002) THEN
+    RAISE EXCEPTION 'FAIL: a third person was given an edit';
+  END IF;
+  RESET ROLE;
+
+  IF has_function_privilege('anon', 'dm_changes_since(timestamptz)', 'EXECUTE')
+     OR has_function_privilege('anon', 'dm_edited_since(timestamptz, bigint, integer)', 'EXECUTE')
+     OR has_function_privilege('anon', 'dm_ids_present(uuid, bigint, bigint)', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'dm_retention()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'FAIL: the changes are reachable by someone they are not for';
+  END IF;
+  IF has_table_privilege('authenticated', 'dm_tombstones', 'SELECT') THEN
+    RAISE EXCEPTION 'FAIL: a signed-in account can read the deletes log directly';
+  END IF;
+  RAISE NOTICE 'ok  deleted DMs are logged for the two people in them (031)';
+END $$;
+RESET ROLE;
+
 ROLLBACK;
