@@ -4572,7 +4572,8 @@ RESET ROLE;
 -- ============================================================
 -- Only accepted friends, never a request either way or a stranger, so the
 -- search box cannot be used to find out who has an account. The text is
--- matched as written: `_` is a letter of a handle, not a LIKE wildcard.
+-- matched as written: `_` is a letter of a handle, not a LIKE wildcard. A
+-- friend's search stays within their own friends, and a block ends a match.
 INSERT INTO auth.users (id) VALUES
   ('03200000-0000-4000-8000-00000000000a'),
   ('03200000-0000-4000-8000-00000000000b'),
@@ -4601,6 +4602,8 @@ DO $$
 DECLARE
   v_me   CONSTANT TEXT := '{"sub":"03200000-0000-4000-8000-00000000000a","role":"authenticated"}';
   v_pend CONSTANT TEXT := '{"sub":"03200000-0000-4000-8000-00000000000e","role":"authenticated"}';
+  v_riv  CONSTANT TEXT := '{"sub":"03200000-0000-4000-8000-00000000000b","role":"authenticated"}';
+  v_blk  CONSTANT TEXT := '{"sub":"03200000-0000-4000-8000-00000000000d","role":"authenticated"}';
   v_page JSONB;
   v_got  TEXT[];
 BEGIN
@@ -4648,6 +4651,35 @@ BEGIN
   v_page := search_friends('fs_r', 'fs_rio', 1);
   IF (v_page->'rows'->0->>'handle') <> 'fs_river' OR (v_page->>'has_more')::BOOLEAN THEN
     RAISE EXCEPTION 'FAIL: the second page of one is wrong: %', v_page;
+  END IF;
+
+  -- Asking for no rows still answers one page of one, not all of them.
+  v_page := search_friends('fs_r', NULL, 0);
+  IF jsonb_array_length(v_page->'rows') <> 1 OR NOT (v_page->>'has_more')::BOOLEAN THEN
+    RAISE EXCEPTION 'FAIL: a limit of 0 was not held to one row: %', v_page;
+  END IF;
+
+  -- A friend's search reaches their own friends, never yours: fs_river is
+  -- a friend of fs_me, and fs_rio is fs_me's friend but not theirs.
+  PERFORM set_config('request.jwt.claims', v_riv, true);
+  SELECT array_agg(e->>'handle' ORDER BY ord) INTO v_got
+    FROM jsonb_array_elements(search_friends('fs_')->'rows') WITH ORDINALITY AS t(e, ord);
+  IF v_got IS DISTINCT FROM ARRAY['fs_me'] THEN
+    RAISE EXCEPTION 'FAIL: a friend''s search found %, past their own friends', v_got;
+  END IF;
+
+  -- Blocking a friend ends the friendship, so the search no longer finds
+  -- them, from either side.
+  PERFORM set_config('request.jwt.claims', v_me, true);
+  PERFORM block_user('03200000-0000-4000-8000-00000000000d');
+  SELECT array_agg(e->>'handle' ORDER BY ord) INTO v_got
+    FROM jsonb_array_elements(search_friends('river')->'rows') WITH ORDINALITY AS t(e, ord);
+  IF v_got IS DISTINCT FROM ARRAY['fs_river'] THEN
+    RAISE EXCEPTION 'FAIL: after a block, river found %', v_got;
+  END IF;
+  PERFORM set_config('request.jwt.claims', v_blk, true);
+  IF search_friends('fs_me')->'rows' <> '[]'::jsonb THEN
+    RAISE EXCEPTION 'FAIL: somebody blocked still finds the one who blocked them';
   END IF;
 
   -- A request is not a friend, from either side.
