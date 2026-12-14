@@ -4567,4 +4567,108 @@ BEGIN
 END $$;
 RESET ROLE;
 
+-- ============================================================
+-- Searching your own friends by handle (032)
+-- ============================================================
+-- Only accepted friends, never a request either way or a stranger, so the
+-- search box cannot be used to find out who has an account. The text is
+-- matched as written: `_` is a letter of a handle, not a LIKE wildcard.
+INSERT INTO auth.users (id) VALUES
+  ('03200000-0000-4000-8000-00000000000a'),
+  ('03200000-0000-4000-8000-00000000000b'),
+  ('03200000-0000-4000-8000-00000000000c'),
+  ('03200000-0000-4000-8000-00000000000d'),
+  ('03200000-0000-4000-8000-00000000000e'),
+  ('03200000-0000-4000-8000-00000000000f');
+INSERT INTO users (id, handle, chat_public_key, signing_public_key) VALUES
+  ('03200000-0000-4000-8000-00000000000a', 'fs_me',    'c', 's'),
+  ('03200000-0000-4000-8000-00000000000b', 'fs_river', 'c', 's'),
+  ('03200000-0000-4000-8000-00000000000c', 'fs_rio',   'c', 's'),
+  ('03200000-0000-4000-8000-00000000000d', 'fsxriver', 'c', 's'),
+  ('03200000-0000-4000-8000-00000000000e', 'fs_rpend', 'c', 's'),
+  ('03200000-0000-4000-8000-00000000000f', 'fs_rstr',  'c', 's');
+INSERT INTO friendships (low_id, high_id, requester_id, status) VALUES
+  ('03200000-0000-4000-8000-00000000000a', '03200000-0000-4000-8000-00000000000b',
+   '03200000-0000-4000-8000-00000000000a', 'accepted'),
+  ('03200000-0000-4000-8000-00000000000a', '03200000-0000-4000-8000-00000000000c',
+   '03200000-0000-4000-8000-00000000000c', 'accepted'),
+  ('03200000-0000-4000-8000-00000000000a', '03200000-0000-4000-8000-00000000000d',
+   '03200000-0000-4000-8000-00000000000a', 'accepted'),
+  ('03200000-0000-4000-8000-00000000000a', '03200000-0000-4000-8000-00000000000e',
+   '03200000-0000-4000-8000-00000000000e', 'pending');
+
+DO $$
+DECLARE
+  v_me   CONSTANT TEXT := '{"sub":"03200000-0000-4000-8000-00000000000a","role":"authenticated"}';
+  v_pend CONSTANT TEXT := '{"sub":"03200000-0000-4000-8000-00000000000e","role":"authenticated"}';
+  v_page JSONB;
+  v_got  TEXT[];
+BEGIN
+  PERFORM set_config('request.jwt.claims', v_me, true);
+  SET LOCAL ROLE authenticated;
+
+  SELECT array_agg(e->>'handle' ORDER BY ord) INTO v_got
+    FROM jsonb_array_elements(search_friends('fs_r')->'rows') WITH ORDINALITY AS t(e, ord);
+  IF v_got IS DISTINCT FROM ARRAY['fs_rio', 'fs_river'] THEN
+    RAISE EXCEPTION 'FAIL: fs_r found %, not the two friends it names', v_got;
+  END IF;
+
+  -- Typed the way people type it: with the @, in capitals.
+  SELECT array_agg(e->>'handle' ORDER BY ord) INTO v_got
+    FROM jsonb_array_elements(search_friends('  @FS_R ')->'rows') WITH ORDINALITY AS t(e, ord);
+  IF v_got IS DISTINCT FROM ARRAY['fs_rio', 'fs_river'] THEN
+    RAISE EXCEPTION 'FAIL: @FS_R found %', v_got;
+  END IF;
+
+  -- Anywhere in the handle, not only at its start.
+  SELECT array_agg(e->>'handle' ORDER BY ord) INTO v_got
+    FROM jsonb_array_elements(search_friends('river')->'rows') WITH ORDINALITY AS t(e, ord);
+  IF v_got IS DISTINCT FROM ARRAY['fs_river', 'fsxriver'] THEN
+    RAISE EXCEPTION 'FAIL: river found %', v_got;
+  END IF;
+
+  IF search_friends('%')->'rows' <> '[]'::jsonb
+     OR search_friends('')->'rows' <> '[]'::jsonb
+     OR search_friends('  @ ')->'rows' <> '[]'::jsonb
+     OR search_friends(NULL)->'rows' <> '[]'::jsonb THEN
+    RAISE EXCEPTION 'FAIL: an empty or wildcard search listed somebody';
+  END IF;
+
+  -- The row a friends tab draws, so a hit opens a conversation the same way.
+  v_page := search_friends('fs_rio');
+  IF NOT ((v_page->'rows'->0) ?& ARRAY['id', 'handle', 'chat_public_key', 'signing_public_key', 'since']) THEN
+    RAISE EXCEPTION 'FAIL: a hit is not a friend row: %', v_page;
+  END IF;
+
+  -- Paged on the handle, like a tab.
+  v_page := search_friends('fs_r', NULL, 1);
+  IF (v_page->'rows'->0->>'handle') <> 'fs_rio' OR NOT (v_page->>'has_more')::BOOLEAN THEN
+    RAISE EXCEPTION 'FAIL: the first page of one is wrong: %', v_page;
+  END IF;
+  v_page := search_friends('fs_r', 'fs_rio', 1);
+  IF (v_page->'rows'->0->>'handle') <> 'fs_river' OR (v_page->>'has_more')::BOOLEAN THEN
+    RAISE EXCEPTION 'FAIL: the second page of one is wrong: %', v_page;
+  END IF;
+
+  -- A request is not a friend, from either side.
+  PERFORM set_config('request.jwt.claims', v_pend, true);
+  IF search_friends('fs_me')->'rows' <> '[]'::jsonb THEN
+    RAISE EXCEPTION 'FAIL: a pending request was found as a friend';
+  END IF;
+  RESET ROLE;
+
+  IF has_function_privilege('anon', 'search_friends(text, text, integer)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'FAIL: anon can search somebody''s friends';
+  END IF;
+  PERFORM set_config('request.jwt.claims', '', true);
+  BEGIN
+    PERFORM search_friends('fs');
+    RAISE EXCEPTION 'FAIL: a search with no account answered';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'not_authenticated' THEN RAISE; END IF;
+  END;
+  RAISE NOTICE 'ok  you can search your own friends, and nobody else (032)';
+END $$;
+RESET ROLE;
+
 ROLLBACK;
